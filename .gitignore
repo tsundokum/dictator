@@ -3,3 +3,5 @@ test_config
 test_audio
 test_e2e
 .env
+.build/
+test_clipboard

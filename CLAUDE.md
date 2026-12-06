@@ -6,19 +6,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 make        # build
-make test   # config parser unit tests
+make test   # config, audio and clipboard tests
+make test-recording-x11   # isolated hotkey, provider failure and notification test (Xvfb, xdotool, dbus-run-session, python3-gi)
+make test-clipboard-x11   # isolated X11 selection tests (requires Xvfb and xclip)
 make clean  # remove build artifacts
 ```
 
-Build deps: `sudo apt install gcc libx11-dev libasound2-dev libcurl4-openssl-dev libevdev-dev`
-
-Linker flags: `-lX11 -lasound -lcurl -lpthread -levdev`
+Build dependencies and installation commands are listed in README.md. The Makefile generates Wayland client bindings in .build/clipboard.
 
 Compile-time flags: `-DUSE_X11 -DUSE_EVDEV` (both enabled by default in Makefile)
 
 ## Architecture
 
-Single C file (`dictator.c`), two threads, two backends (X11 and evdev/Wayland). Tests in `test_config.c` which `#include`s `dictator.c` directly (with `#define main dictator_main` to avoid symbol collision) so it can access the static `cfg` struct and `load_config_file()`.
+Main daemon in `dictator.c`, clipboard helper in `clipboard/`, two backends (X11 and evdev/Wayland). Tests in `test_config.c` which `#include`s `dictator.c` directly (with `#define main dictator_main` to avoid symbol collision) so it can access the static `cfg` struct and `load_config_file()`.
 
 Key statics: `pcm_buf` (recording buffer), `cfg` (config struct with speech2text_key/speech2text_paste_key hotkey sub-structs and notify flag), `groq_key`/`aai_key` (loaded from .env), `active_backend` (detected at runtime).
 
@@ -32,11 +32,13 @@ Config parsing uses `MOD_SHIFT`, `MOD_CTRL`, `MOD_ALT`, `MOD_SUPER` (not X11 mas
 
 ### Flow
 
-`load_config()` → `load_env()` → `detect_backend()` → backend-specific init + event loop → on key press spawn `record_thread()` → on key release join thread, `handle_recording_done()` (builds WAV, transcribes, pastes).
+`load_config()` → `load_env()` → `detect_backend()` → backend-specific init + event loop → on key press spawn `record_thread()` → on key release join the capture thread and enqueue an owned copy of the samples and action.
 
 1. **Main thread** — dispatches to `run_x11()` or `run_evdev()` based on detected backend. Each runs its own event loop.
 
-2. **Recording thread** — ALSA capture at 16kHz/mono/16-bit into `pcm_buf` until `recording` flag clears or 60s max.
+2. **Recording thread** — ALSA capture at 16kHz/mono/16-bit into `pcm_buf` until the hotkey is released or the configured duration is reached.
+
+3. **Transcription worker** — consumes the queue in release order and handles transcription and delivery.
 
 ### Key components
 
@@ -46,14 +48,14 @@ Config parsing uses `MOD_SHIFT`, `MOD_CTRL`, `MOD_ALT`, `MOD_SUPER` (not X11 mas
 | `parse_hotkey()` | Parses modifier prefixes + key name into a `struct hotkey` (using `MOD_*` flags) |
 | `detect_backend()` | Checks `XDG_SESSION_TYPE` to pick X11 or evdev backend |
 | `load_env()` | Reads `GROQ=` and `ASSEMBLYAI=` from `.env` |
-| `notify()` | Fires `notify-send` (respects `cfg.notify`) |
+| `notify()` | Sends a desktop notification over the user session bus (respects `cfg.notify`) |
 | `record_thread()` | ALSA capture into `pcm_buf` |
 | `build_wav()` | Wraps PCM buffer in a WAV header (in-memory) |
 | `transcribe()` | Tries Groq first, falls back to AssemblyAI |
-| `transcribe_groq()` | Single-POST Groq Whisper API (plain text response) |
+| `groq_audio()` | Single-POST Groq Whisper API (plain text response) |
 | `transcribe_aai()` | Uploads WAV to AssemblyAI, submits transcript job, polls for result |
-| `handle_recording_done()` | Shared post-recording logic: build WAV → transcribe → paste |
-| `paste_text()` | Clipboard + paste: `xclip`/`xdotool` on X11, `wl-copy`/`ydotool` on Wayland |
+| `process_recording()` | Shared post-recording logic: build WAV → transcribe → paste |
+| `deliver_text()` | Copies directly for the copy-only action. Runs the selection-owning helper for both auto-paste actions. |
 | `run_x11()` | X11 backend: hotkey grab, X11 event loop |
 | `run_evdev()` | Evdev backend: device discovery, poll-based event loop with libevdev |
 | `keyname_to_evdev()` | Maps config key names to evdev keycodes via static lookup table |

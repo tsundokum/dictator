@@ -1,8 +1,10 @@
 /*
  * dictator — hold a hotkey to dictate, release to transcribe
- * Build: gcc -O2 -Wall -Wextra -DUSE_X11 -DUSE_EVDEV -o dictator dictator.c -lX11 -lasound -lcurl -lpthread -levdev
+ * Build with make.
  */
 
+#include "clipboard/clipboard.h"
+#include <gio/gio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,8 +182,12 @@ static int load_config_file(const char *path) {
     return 0;
 }
 
+#ifndef DICTATOR_CONFIG_FILE
+#define DICTATOR_CONFIG_FILE "/etc/dictator.conf"
+#endif
+
 static void load_config(void) {
-    load_config_file("/etc/dictator.conf"); /* missing is fine — defaults apply */
+    load_config_file(DICTATOR_CONFIG_FILE); /* missing is fine — defaults apply */
 }
 
 /* ── .env loader ────────────────────────────────────────────────────── */
@@ -213,28 +219,34 @@ static int load_env(void) {
 
 /* ── Notify helper ──────────────────────────────────────────────────── */
 
-__attribute__((warn_unused_result))
-static int run(const char *cmd) { return system(cmd); }
-
-static void notify(const char *msg) {
+static void desktop_notice(const char *title, const char *message, bool transient) {
     if (!cfg.notify) return;
-    /* Escape single quotes: replace ' with '\'' for safe shell interpolation */
-    char safe[512];
-    size_t j = 0;
-    for (size_t i = 0; msg[i] && j + 4 < sizeof(safe); i++) {
-        if (msg[i] == '\'') {
-            memcpy(safe + j, "'\\''", 4);
-            j += 4;
-        } else {
-            safe[j++] = msg[i];
-        }
+    GError *error = NULL;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+    if (bus) {
+        GVariantBuilder hints;
+        g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add(&hints, "{sv}", "transient", g_variant_new_boolean(transient));
+        char *utf8 = g_utf8_make_valid(message, -1);
+        char *body = g_markup_escape_text(utf8, -1);
+        GVariant *reply = g_dbus_connection_call_sync(bus, "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify",
+            g_variant_new("(susss@as@a{sv}i)", "Dictator", 0u, "audio-input-microphone",
+                          title, body, g_variant_new_strv(NULL, 0), g_variant_builder_end(&hints),
+                          transient ? 2500 : -1),
+            G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &error);
+        if (reply) g_variant_unref(reply);
+        g_free(body);
+        g_free(utf8);
+        g_object_unref(bus);
     }
-    safe[j] = '\0';
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "notify-send -t 2000 'Dictator' '%s' 2>/dev/null &", safe);
-    if (run(cmd)) { /* best effort */ }
+    if (error) {
+        fprintf(stderr, "dictator: could not send notification (%s): %s\n", title, error->message);
+        g_error_free(error);
+    }
 }
+
+static void notify(const char *msg) { desktop_notice("Dictator", msg, true); }
 
 /* ── ALSA recording thread ──────────────────────────────────────────── */
 
@@ -271,7 +283,6 @@ static void *record_thread(void *arg) {
         return NULL;
     }
 
-    pcm_pos = 0;
     int warned = 0;
     size_t max_samples = (size_t)(SAMPLE_RATE * cfg.max_duration);
     while (recording && pcm_pos + period <= (snd_pcm_uframes_t)max_samples) {
@@ -300,6 +311,37 @@ static void *record_thread(void *arg) {
 
     snd_pcm_close(pcm);
     return NULL;
+}
+
+/* The input loop owns the capture buffer. The transcription worker owns a
+ * separate copy of each released recording, including its requested action. */
+struct recording_job {
+    enum action action;
+    size_t count;
+    int16_t samples[];
+};
+
+static GAsyncQueue *job_queue;
+static atomic_uint pending_jobs;
+static struct recording_job stop_worker;
+#define MAX_PENDING_JOBS 8
+
+static bool start_recording(pthread_t *thread) {
+    if (atomic_load(&pending_jobs) >= MAX_PENDING_JOBS) {
+        desktop_notice("Dictator is busy", "Eight recordings are still processing. Try again shortly.", false);
+        return false;
+    }
+    pcm_pos = 0;
+    recording = 1;
+    int err = pthread_create(thread, NULL, record_thread, NULL);
+    if (err) {
+        recording = 0;
+        fprintf(stderr, "dictator: recording thread: %s\n", strerror(err));
+        notify("Failed to start recording");
+        return false;
+    }
+    notify("Recording...");
+    return true;
 }
 
 /* ── WAV builder (in-memory) ────────────────────────────────────────── */
@@ -336,6 +378,7 @@ static size_t build_wav(int16_t *samples, size_t num_samples, uint8_t **out) {
 /* ── curl write callback ────────────────────────────────────────────── */
 
 struct response { char *data; size_t len; };
+struct provider_error { char reason[192]; };
 
 static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *userp) {
     size_t bytes = size * nmemb;
@@ -467,7 +510,7 @@ static char *json_get_string(const char *json, const char *key) {
 /* Perform request, check for errors, return response.
  * Caller must free resp->data. Returns 0 on success, -1 on failure. */
 static int api_request(CURL *curl, struct curl_slist *headers,
-                       struct response *resp, const char *label) {
+                       struct response *resp, const char *label, struct provider_error *error) {
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, resp);
@@ -476,11 +519,10 @@ static int api_request(CURL *curl, struct curl_slist *headers,
     if (cfg.proxy[0])
         curl_easy_setopt(curl, CURLOPT_PROXY, cfg.proxy);
 
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     CURLcode res = curl_easy_perform(curl);
     if (res != CURLE_OK) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "Network error: %s", curl_easy_strerror(res));
-        notify(msg);
+        snprintf(error->reason, sizeof(error->reason), "%s", curl_easy_strerror(res));
         fprintf(stderr, "dictator: %s curl: %s\n", label, curl_easy_strerror(res));
         return -1;
     }
@@ -488,10 +530,8 @@ static int api_request(CURL *curl, struct curl_slist *headers,
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     if (http_code < 200 || http_code >= 300) {
-        char msg[256];
-        snprintf(msg, sizeof(msg), "API error %ld (%s)", http_code, label);
-        notify(msg);
-        fprintf(stderr, "dictator: %s: %s\n", msg, resp->data ? resp->data : "");
+        snprintf(error->reason, sizeof(error->reason), "HTTP %ld", http_code);
+        fprintf(stderr, "dictator: API error %ld (%s): %s\n", http_code, label, resp->data ? resp->data : "");
         return -1;
     }
     return 0;
@@ -499,7 +539,8 @@ static int api_request(CURL *curl, struct curl_slist *headers,
 
 /* ── Groq Whisper API ──────────────────────────────────────────────── */
 
-static char *groq_audio(uint8_t *wav, size_t wav_len, const char *endpoint) {
+static char *groq_audio(uint8_t *wav, size_t wav_len, const char *endpoint,
+                        struct provider_error *error) {
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
 
@@ -527,7 +568,7 @@ static char *groq_audio(uint8_t *wav, size_t wav_len, const char *endpoint) {
     curl_easy_setopt(curl, CURLOPT_URL, endpoint);
     curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
 
-    if (api_request(curl, headers, &resp, "groq") < 0) {
+    if (api_request(curl, headers, &resp, "groq", error) < 0) {
         curl_mime_free(mime);
         curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
@@ -540,6 +581,7 @@ static char *groq_audio(uint8_t *wav, size_t wav_len, const char *endpoint) {
     curl_easy_cleanup(curl);
 
     /* Trim leading and trailing whitespace */
+    if (!resp.data) g_strlcpy(error->reason, "The server returned an empty response", sizeof(error->reason));
     if (resp.data) {
         size_t len = strlen(resp.data);
         while (len > 0 && (resp.data[len-1] == '\n' || resp.data[len-1] == '\r'
@@ -554,19 +596,9 @@ static char *groq_audio(uint8_t *wav, size_t wav_len, const char *endpoint) {
     return resp.data;
 }
 
-static char *transcribe_groq(uint8_t *wav, size_t wav_len) {
-    return groq_audio(wav, wav_len,
-                      "https://api.groq.com/openai/v1/audio/transcriptions");
-}
-
-static char *translate_groq(uint8_t *wav, size_t wav_len) {
-    return groq_audio(wav, wav_len,
-                      "https://api.groq.com/openai/v1/audio/translations");
-}
-
 /* ── AssemblyAI transcription API ──────────────────────────────────── */
 
-static char *transcribe_aai(uint8_t *wav, size_t wav_len) {
+static char *transcribe_aai(uint8_t *wav, size_t wav_len, struct provider_error *error) {
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, aai_key);
 
@@ -581,19 +613,19 @@ static char *transcribe_aai(uint8_t *wav, size_t wav_len) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)wav_len);
 
     struct response resp = {0};
-    if (api_request(curl, headers, &resp, "aai-upload") < 0) {
+    if (api_request(curl, headers, &resp, "aai-upload", error) < 0) {
         free(resp.data);
         curl_easy_cleanup(curl);
         curl_slist_free_all(headers);
         return NULL;
     }
 
-    char *upload_url = json_get_string(resp.data, "upload_url");
+    char *upload_url = json_get_string(resp.data ? resp.data : "", "upload_url");
     free(resp.data);
     curl_easy_cleanup(curl);
 
     if (!upload_url) {
-        notify("Upload failed: no URL returned");
+        g_strlcpy(error->reason, "The upload returned no URL", sizeof(error->reason));
         curl_slist_free_all(headers);
         return NULL;
     }
@@ -618,19 +650,19 @@ static char *transcribe_aai(uint8_t *wav, size_t wav_len) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
 
     resp = (struct response){0};
-    if (api_request(curl, headers, &resp, "aai-submit") < 0) {
+    if (api_request(curl, headers, &resp, "aai-submit", error) < 0) {
         free(resp.data);
         curl_easy_cleanup(curl);
         curl_slist_free_all(headers);
         return NULL;
     }
 
-    char *transcript_id = json_get_string(resp.data, "id");
+    char *transcript_id = json_get_string(resp.data ? resp.data : "", "id");
     free(resp.data);
     curl_easy_cleanup(curl);
 
     if (!transcript_id) {
-        notify("Transcription submit failed: no ID returned");
+        g_strlcpy(error->reason, "The server returned no transcription ID", sizeof(error->reason));
         curl_slist_free_all(headers);
         return NULL;
     }
@@ -657,29 +689,25 @@ static char *transcribe_aai(uint8_t *wav, size_t wav_len) {
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
 
         resp = (struct response){0};
-        if (api_request(curl, headers, &resp, "aai-poll") < 0) {
+        if (api_request(curl, headers, &resp, "aai-poll", error) < 0) {
             free(resp.data);
             curl_easy_cleanup(curl);
             break;
         }
 
-        char *status = json_get_string(resp.data, "status");
+        char *status = json_get_string(resp.data ? resp.data : "", "status");
         if (status && strcmp(status, "completed") == 0) {
-            result = json_get_string(resp.data, "text");
+            result = json_get_string(resp.data ? resp.data : "", "text");
+            if (!result) g_strlcpy(error->reason, "The result contained no text field", sizeof(error->reason));
             free(status);
             free(resp.data);
             curl_easy_cleanup(curl);
             break;
         }
         if (status && strcmp(status, "error") == 0) {
-            char *err = json_get_string(resp.data, "error");
-            char msg[256];
-            snprintf(msg, sizeof(msg), "Transcription error: %s",
-                     err ? err : "unknown");
-            notify(msg);
-            fprintf(stderr, "dictator: %s\n", msg);
-            fprintf(stderr, "dictator: response: %s\n",
-                    resp.data ? resp.data : "(null)");
+            char *err = json_get_string(resp.data ? resp.data : "", "error");
+            g_strlcpy(error->reason, err ? err : "The server could not transcribe the recording",
+                      sizeof(error->reason));
             free(err);
             free(status);
             free(resp.data);
@@ -689,6 +717,7 @@ static char *transcribe_aai(uint8_t *wav, size_t wav_len) {
         free(status);
         free(resp.data);
         curl_easy_cleanup(curl);
+        if (attempt == 119) g_strlcpy(error->reason, "Timed out waiting for transcription", sizeof(error->reason));
     }
 
     curl_slist_free_all(headers);
@@ -705,55 +734,79 @@ static char *transcribe_aai(uint8_t *wav, size_t wav_len) {
 
 /* ── Transcription with fallback ───────────────────────────────────── */
 
+static void provider_failed(const char *provider, const struct provider_error *error, bool fallback) {
+    char title[80], body[256];
+    snprintf(title, sizeof(title), "Dictator — %s failed", provider);
+    snprintf(body, sizeof(body), "%s%s", error->reason, fallback ? ". Trying AssemblyAI." : "");
+    fprintf(stderr, "dictator: %s failed: %s\n", provider, body);
+    desktop_notice(title, body, false);
+}
+
 static char *transcribe(uint8_t *wav, size_t wav_len) {
     if (have_groq) {
-        char *result = transcribe_groq(wav, wav_len);
+        struct provider_error error = {"Could not start the request"};
+        char *result = groq_audio(wav, wav_len, "https://api.groq.com/openai/v1/audio/transcriptions", &error);
         if (result) return result;
-        fprintf(stderr, "dictator: Groq failed\n");
-        if (have_aai)
-            notify("Groq failed, trying AssemblyAI...");
+        provider_failed("Groq", &error, have_aai);
     }
-    if (have_aai)
-        return transcribe_aai(wav, wav_len);
+    if (have_aai) {
+        struct provider_error error = {"Could not start the request"};
+        char *result = transcribe_aai(wav, wav_len, &error);
+        if (!result) provider_failed("AssemblyAI", &error, false);
+        return result;
+    }
     return NULL;
 }
 
-/* ── Translation (Groq only — AssemblyAI doesn't support it) ───────── */
-
 static char *translate(uint8_t *wav, size_t wav_len) {
     if (!have_groq) {
-        notify("Translation requires Groq API key");
+        desktop_notice("Dictator — translation unavailable", "Translation requires a Groq API key.", false);
         return NULL;
     }
-    char *r = translate_groq(wav, wav_len);
-    if (!r) notify("Translation failed");
-    return r;
+    struct provider_error error = {"Could not start the request"};
+    char *result = groq_audio(wav, wav_len, "https://api.groq.com/openai/v1/audio/translations", &error);
+    if (!result) provider_failed("Groq", &error, false);
+    return result;
 }
 
 /* ── Clipboard + paste ──────────────────────────────────────────────── */
 
-static void paste_text(const char *text, int autopaste) {
-    /* Copy to both clipboard and primary selection */
-    if (active_backend == BACKEND_EVDEV) {
-        FILE *p = popen("wl-copy", "w");
-        if (p) { fwrite(text, 1, strlen(text), p); pclose(p); }
-        p = popen("wl-copy --primary", "w");
-        if (p) { fwrite(text, 1, strlen(text), p); pclose(p); }
-    } else {
-        FILE *p = popen("xclip -selection clipboard", "w");
-        if (p) { fwrite(text, 1, strlen(text), p); pclose(p); }
-        p = popen("xclip -selection primary", "w");
-        if (p) { fwrite(text, 1, strlen(text), p); pclose(p); }
+static bool copy_text(const char *text) {
+    static const char *const wayland[] = {"wl-copy", "wl-copy --primary"};
+    static const char *const x11[] = {"xclip -selection clipboard", "xclip -selection primary"};
+    const char *const *commands = active_backend == BACKEND_EVDEV ? wayland : x11;
+    for (int i = 0; i < SELECTION_COUNT; i++) {
+        FILE *p = popen(commands[i], "w");
+        if (!p) return i == PRIMARY;
+        size_t len = strlen(text);
+        bool written = fwrite(text, 1, len, p) == len;
+        /* Some Wayland compositors only provide the regular clipboard. */
+        if (pclose(p) != 0 || !written) return i == PRIMARY;
     }
-    if (!autopaste) return;
-    /* Small delay to ensure clipboard is set */
-    usleep(50000);
-    /* Simulate Shift+Insert — works in both GUI apps and terminals */
-    if (active_backend == BACKEND_EVDEV) {
-        if (run("ydotool key 42:1 110:1 110:0 42:0")) { /* best effort */ }
-    } else {
-        if (run("xdotool key --clearmodifiers shift+Insert")) { /* best effort */ }
+    return true;
+}
+
+static void deliver_text(const char *text, enum action act) {
+    /* Flush the transcript even if a clipboard owner or the key tool fails. */
+    printf("dictator: %s\n", text);
+    fflush(stdout);
+    if (act == ACT_COPY) {
+        notify(copy_text(text) ? "Done — copied to clipboard" : "Copy failed — transcript in service log");
+        return;
     }
+    enum paste_result result = preserved_paste(text, active_backend == BACKEND_EVDEV);
+    const char *message;
+    switch (result) {
+    case PASTE_SENT:
+        message = act == ACT_TRANSLATE ? "Translation — paste sent" : "Paste sent";
+        break;
+    case SNAPSHOT_FAILED: message = "Could not preserve clipboard — transcript in service log"; break;
+    case PASTE_UNCONFIRMED: message = "Paste unconfirmed — transcript in service log"; break;
+    case RESTORE_FAILED: message = "Clipboard restoration failed — transcript in service log"; break;
+    default: message = "Paste failed — transcript in service log"; break;
+    }
+    if (result != PASTE_SENT) fprintf(stderr, "dictator: %s\n", message);
+    notify(message);
 }
 
 /* ── Signal handling ─────────────────────────────────────────────────── */
@@ -767,31 +820,25 @@ static void handle_signal(int sig) {
 
 /* ── Shared post-recording logic ─────────────────────────────────────── */
 
-static void handle_recording_done(enum action act) {
-    if (pcm_pos == 0) {
-        notify("No audio captured");
-        return;
-    }
-
-    printf("dictator: captured %zu samples (%.1fs)\n",
-           pcm_pos, (double)pcm_pos / SAMPLE_RATE);
-
-    size_t nchunks = (pcm_pos + CHUNK_SAMPLES - 1) / CHUNK_SAMPLES;
+static void process_recording(struct recording_job *job) {
+    size_t nchunks = (job->count + CHUNK_SAMPLES - 1) / CHUNK_SAMPLES;
     char result[16384] = "";
     size_t result_len = 0;
+    bool failed = false;
 
     for (size_t i = 0; i < nchunks; i++) {
         size_t offset = i * CHUNK_SAMPLES;
-        size_t chunk_samples = pcm_pos - offset;
+        size_t chunk_samples = job->count - offset;
         if (chunk_samples > CHUNK_SAMPLES) chunk_samples = CHUNK_SAMPLES;
 
         uint8_t *wav;
-        size_t wav_len = build_wav(pcm_buf + offset, chunk_samples, &wav);
+        size_t wav_len = build_wav(job->samples + offset, chunk_samples, &wav);
         if (!wav_len) { notify("WAV build failed"); return; }
 
-        char *text = (act == ACT_TRANSLATE) ? translate(wav, wav_len)
-                                            : transcribe(wav, wav_len);
+        char *text = (job->action == ACT_TRANSLATE) ? translate(wav, wav_len)
+                                                    : transcribe(wav, wav_len);
         free(wav);
+        if (!text) failed = true;
 
         if (text && strlen(text) > 0) {
             if (result_len > 0 && result_len + 1 < sizeof(result)) {
@@ -808,15 +855,41 @@ static void handle_recording_done(enum action act) {
     }
 
     if (result_len > 0) {
-        paste_text(result, act != ACT_COPY);
-        const char *msg = (act == ACT_TRANSLATE) ? "Done — translated & pasted"
-                        : (act == ACT_PASTE)     ? "Done — pasted"
-                        :                          "Done — copied to clipboard";
-        notify(msg);
-        printf("dictator: %s\n", result);
-    } else {
+        deliver_text(result, job->action);
+    } else if (!failed) {
         notify("No text returned");
     }
+}
+
+static gpointer transcription_worker(gpointer unused) {
+    (void)unused;
+    for (;;) {
+        struct recording_job *job = g_async_queue_pop(job_queue);
+        if (job == &stop_worker) return NULL;
+        process_recording(job);
+        g_free(job);
+        atomic_fetch_sub(&pending_jobs, 1);
+    }
+}
+
+static void submit_recording(enum action action) {
+    if (!pcm_pos) {
+        notify("No audio captured");
+        return;
+    }
+    size_t bytes = pcm_pos * sizeof(*pcm_buf);
+    struct recording_job *job = g_try_malloc(sizeof(*job) + bytes);
+    if (!job) {
+        desktop_notice("Dictator — recording failed", "Insufficient memory to submit the recording.", false);
+        return;
+    }
+    job->action = action;
+    job->count = pcm_pos;
+    memcpy(job->samples, pcm_buf, bytes);
+    fprintf(stderr, "dictator: captured %zu samples (%.1fs)\n", pcm_pos, (double)pcm_pos / SAMPLE_RATE);
+    unsigned ahead = atomic_fetch_add(&pending_jobs, 1);
+    g_async_queue_push(job_queue, job);
+    if (ahead) notify("Recording queued for transcription");
 }
 
 /* ── Hotkey display helper ───────────────────────────────────────────── */
@@ -960,23 +1033,14 @@ static int run_x11(void) {
                     continue;
                 }
 
-                is_recording = 1;
-                recording = 1;
-                notify("Recording...");
-                if (pthread_create(&tid, NULL, record_thread, NULL) != 0) {
-                    perror("dictator: pthread_create");
-                    notify("Failed to start recording");
-                    is_recording = 0;
-                    recording = 0;
-                    continue;
-                }
+                is_recording = start_recording(&tid);
             }
             else if (ev.type == KeyRelease && is_recording &&
                      ev.xkey.keycode == active_kc) {
                 recording = 0;
                 pthread_join(tid, NULL);
                 is_recording = 0;
-                handle_recording_done(active_action);
+                submit_recording(active_action);
             }
         }
     }
@@ -1178,16 +1242,7 @@ static int run_evdev(void) {
                 }
                 if (!matched) continue;
 
-                is_recording = 1;
-                recording = 1;
-                notify("Recording...");
-                if (pthread_create(&tid, NULL, record_thread, NULL) != 0) {
-                    perror("dictator: pthread_create");
-                    notify("Failed to start recording");
-                    is_recording = 0;
-                    recording = 0;
-                    continue;
-                }
+                is_recording = start_recording(&tid);
             }
             else if (ev.value == 0 && is_recording &&
                      (int)ev.code == active_code) {
@@ -1195,7 +1250,7 @@ static int run_evdev(void) {
                 recording = 0;
                 pthread_join(tid, NULL);
                 is_recording = 0;
-                handle_recording_done(active_action);
+                submit_recording(active_action);
             }
         }
     }
@@ -1213,7 +1268,10 @@ static int run_evdev(void) {
 
 /* ── Main ───────────────────────────────────────────────────────────── */
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--clipboard-helper"))
+        return clipboard_helper(!strcmp(argv[2], "wayland"));
+    setvbuf(stdout, NULL, _IOLBF, 0);
     load_config();
     if (load_env() < 0) return 1;
     curl_global_init(CURL_GLOBAL_ALL);
@@ -1222,6 +1280,16 @@ int main(void) {
     signal(SIGTERM, handle_signal);
 
     active_backend = detect_backend();
+    job_queue = g_async_queue_new();
+    GError *error = NULL;
+    GThread *worker = g_thread_try_new("transcription", transcription_worker, NULL, &error);
+    if (!worker) {
+        fprintf(stderr, "dictator: could not start transcription worker: %s\n", error->message);
+        g_error_free(error);
+        g_async_queue_unref(job_queue);
+        curl_global_cleanup();
+        return 1;
+    }
 
     int rc = 1;
     switch (active_backend) {
@@ -1240,6 +1308,9 @@ int main(void) {
         break;
     }
 
+    g_async_queue_push(job_queue, &stop_worker);
+    g_thread_join(worker);
+    g_async_queue_unref(job_queue);
     curl_global_cleanup();
     printf("dictator: shutdown\n");
     return rc;

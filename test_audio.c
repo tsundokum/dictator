@@ -335,7 +335,35 @@ static void test_chunk_translate(void) {
 
 /* ── Main ───────────────────────────────────────────────────────────── */
 
+static void test_queued_audio(void) {
+    cfg.notify = 0;
+    job_queue = g_async_queue_new();
+    pcm_pos = 2;
+    pcm_buf[0] = 13;
+    pcm_buf[1] = -7;
+    submit_recording(ACT_TRANSLATE);
+    pcm_pos = 1;
+    pcm_buf[0] = 22;
+    submit_recording(ACT_COPY);
+    pcm_buf[0] = 0;
+    struct recording_job *first = g_async_queue_try_pop(job_queue);
+    struct recording_job *second = g_async_queue_try_pop(job_queue);
+    ASSERT(first && first->action == ACT_TRANSLATE && first->count == 2 &&
+           first->samples[0] == 13 && first->samples[1] == -7, "first recording preserved");
+    ASSERT(second && second->action == ACT_COPY && second->count == 1 &&
+           second->samples[0] == 22, "second recording preserved");
+    g_free(first);
+    g_free(second);
+    atomic_store(&pending_jobs, MAX_PENDING_JOBS);
+    pthread_t unused;
+    ASSERT(!start_recording(&unused) && !recording, "busy hotkey refuses before capture");
+    atomic_store(&pending_jobs, 0);
+    g_async_queue_unref(job_queue);
+    job_queue = NULL;
+}
+
 int main(void) {
+    test_queued_audio();
     /* build_wav tests */
     test_build_wav_1s();
     test_build_wav_chunk_size();

@@ -3,26 +3,60 @@ CFLAGS = -O2 -Wall -Wextra $(shell pkg-config --cflags libevdev)
 BACKEND_FLAGS = -DUSE_X11 -DUSE_EVDEV
 LIBS = -lX11 -lasound -lcurl -lpthread $(shell pkg-config --libs libevdev)
 
-dictator: dictator.c
-	$(CC) $(CFLAGS) $(BACKEND_FLAGS) -o $@ $< $(LIBS)
+CPPFLAGS += -I.build/clipboard $(shell pkg-config --cflags gio-unix-2.0 wayland-client)
+LIBS += -lXt $(shell pkg-config --libs gio-unix-2.0 wayland-client)
+PROTO_DIR := $(shell pkg-config --variable=pkgdatadir wayland-protocols)
+PROTOCOLS := ext-data-control-v1 wlr-data-control-unstable-v1 primary-selection-unstable-v1 xdg-shell
+GEN := .build/clipboard
+PROTO_OBJS := $(addprefix $(GEN)/,$(addsuffix .o,$(PROTOCOLS)))
+CLIP_OBJS := $(addprefix $(GEN)/,clipboard.o x11.o wayland.o) $(PROTO_OBJS)
 
-test_config: test_config.c dictator.c
-	$(CC) $(CFLAGS) $(BACKEND_FLAGS) -o $@ test_config.c $(LIBS)
+dictator: dictator.c clipboard/clipboard.h $(CLIP_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(BACKEND_FLAGS) -o $@ $< $(CLIP_OBJS) $(LIBS)
 
-test_audio: test_audio.c dictator.c
-	$(CC) $(CFLAGS) $(BACKEND_FLAGS) -o $@ test_audio.c $(LIBS)
+vpath %.xml clipboard/protocols $(PROTO_DIR)/unstable/primary-selection $(PROTO_DIR)/stable/xdg-shell
 
-test: test_config test_audio
-	./test_config && ./test_audio
+$(GEN):
+	mkdir -p $@
 
-test_e2e: test_e2e.c dictator.c
-	$(CC) $(CFLAGS) $(BACKEND_FLAGS) -o $@ test_e2e.c $(LIBS)
+$(GEN)/%.h: %.xml | $(GEN)
+	wayland-scanner client-header $< $@
+
+$(GEN)/%.c: %.xml | $(GEN)
+	wayland-scanner private-code $< $@
+
+$(GEN)/%.o: $(GEN)/%.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(GEN)/%.o: clipboard/%.c clipboard/clipboard.h | $(GEN)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(GEN)/wayland.o: $(addprefix $(GEN)/,$(addsuffix .h,$(PROTOCOLS)))
+
+test_config test_audio test_e2e: %: %.c dictator.c clipboard/clipboard.h $(CLIP_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(BACKEND_FLAGS) -o $@ $< $(CLIP_OBJS) $(LIBS)
+
+test_clipboard: test_clipboard.c clipboard/clipboard.h $(CLIP_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(CLIP_OBJS) $(LIBS)
+
+test: test_config test_audio test_clipboard
+	./test_config && ./test_audio && ./test_clipboard
+
+test-clipboard-x11: dictator
+	python3 tests/clipboard_x11.py
+
+$(GEN)/test-recording: dictator.c clipboard/clipboard.h $(CLIP_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(BACKEND_FLAGS) -DDICTATOR_CONFIG_FILE='"dictator.conf"' -o $@ $< $(CLIP_OBJS) $(LIBS)
+
+test-recording-x11: $(GEN)/test-recording
+	dbus-run-session -- /usr/bin/python3 tests/recording_notifications.py $(abspath $<)
 
 e2e: test_e2e
 	./test_e2e
 
 clean:
-	rm -f dictator test_config test_audio test_e2e
+	rm -rf $(GEN)
+	rm -f dictator test_config test_audio test_e2e test_clipboard
 
 install: dictator
 	sudo install -Dm755 dictator /usr/local/bin/dictator
@@ -56,4 +90,4 @@ uninstall:
 	sudo rm -f /usr/local/bin/dictator
 	@echo "Removed binary and service. ~/.config/dictator/ left intact (contains API key)."
 
-.PHONY: clean test e2e install uninstall
+.PHONY: clean test test-clipboard-x11 test-recording-x11 e2e install uninstall
