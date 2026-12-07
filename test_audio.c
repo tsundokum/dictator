@@ -362,7 +362,26 @@ static void test_queued_audio(void) {
     job_queue = NULL;
 }
 
+static void test_request_errors(void) {
+    const long retry_codes[] = {408, 429, 498, 500, 502, 503, 504};
+    for (size_t i = 0; i < G_N_ELEMENTS(retry_codes); i++)
+        ASSERT(http_status(retry_codes[i]) == RETRY, "temporary HTTP error retries");
+    ASSERT(http_status(401) == NEEDS_RESTART, "invalid key pauses capture");
+    ASSERT(http_status(407) == NEEDS_RESTART, "proxy authentication pauses capture");
+    ASSERT(http_status(400) == REJECTED, "invalid recording ends its job");
+    const CURLcode network_errors[] = {
+        CURLE_COULDNT_RESOLVE_PROXY, CURLE_COULDNT_RESOLVE_HOST, CURLE_COULDNT_CONNECT,
+        CURLE_OPERATION_TIMEDOUT, CURLE_SSL_CONNECT_ERROR, CURLE_SEND_ERROR,
+        CURLE_RECV_ERROR, CURLE_PARTIAL_FILE, CURLE_GOT_NOTHING
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(network_errors); i++)
+        ASSERT(transport_status(NULL, network_errors[i]) == RETRY, "connection failure retries");
+    ASSERT(transport_status(NULL, CURLE_PEER_FAILED_VERIFICATION) == NEEDS_RESTART,
+           "untrusted certificate pauses capture");
+}
+
 int main(void) {
+    test_request_errors();
     test_queued_audio();
     /* build_wav tests */
     test_build_wav_1s();

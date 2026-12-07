@@ -46,7 +46,7 @@ test-clipboard-x11: dictator
 	python3 tests/clipboard_x11.py
 
 $(GEN)/test-recording: dictator.c clipboard/clipboard.h $(CLIP_OBJS)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(BACKEND_FLAGS) -DDICTATOR_CONFIG_FILE='"dictator.conf"' -o $@ $< $(CLIP_OBJS) $(LIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(BACKEND_FLAGS) -DDICTATOR_CONFIG_FILE='"dictator.conf"' -DDICTATOR_TEST_CA_FILE='"ca.pem"' -o $@ $< $(CLIP_OBJS) $(LIBS)
 
 test-recording-x11: $(GEN)/test-recording
 	dbus-run-session -- /usr/bin/python3 tests/recording_notifications.py $(abspath $<)

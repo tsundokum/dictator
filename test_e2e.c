@@ -1,10 +1,10 @@
 /*
- * test_e2e — end-to-end integration test: mp3 → PCM → chunked WAV → AssemblyAI
+ * test_e2e — end-to-end integration test: mp3 → PCM → chunked WAV → Groq
  *
  * Converts test.mp3 to raw PCM, runs it through the chunked transcription
  * pipeline, and compares the result against the reference text in test.txt.
  *
- * Requires: ffmpeg, ASSEMBLYAI key in .env, network access, test.mp3, test.txt
+ * Requires: ffmpeg, Groq key in .env, network access, test.mp3, test.txt
  * Build: make test_e2e
  * Run:   ./test_e2e       (NOT part of `make test` — use `make e2e`)
  */
@@ -111,56 +111,6 @@ static size_t load_pcm_from_mp3(const char *mp3_path) {
     return samples;
 }
 
-/* ── Chunked transcription (mirrors handle_recording_done logic) ─────── */
-
-static char *chunked_transcribe(size_t num_samples) {
-    static char result[16384];
-    result[0] = '\0';
-    size_t result_len = 0;
-
-    size_t nchunks = (num_samples + CHUNK_SAMPLES - 1) / CHUNK_SAMPLES;
-    printf("test_e2e: %zu chunk(s) to transcribe\n", nchunks);
-
-    for (size_t i = 0; i < nchunks; i++) {
-        size_t offset = i * CHUNK_SAMPLES;
-        size_t chunk_samples = num_samples - offset;
-        if (chunk_samples > CHUNK_SAMPLES) chunk_samples = CHUNK_SAMPLES;
-
-        uint8_t *wav;
-        size_t wav_len = build_wav(pcm_buf + offset, chunk_samples, &wav);
-        if (!wav_len) {
-            fprintf(stderr, "test_e2e: build_wav failed for chunk %zu\n", i);
-            return NULL;
-        }
-
-        printf("test_e2e: chunk %zu/%zu (%.1fs)...",
-               i + 1, nchunks, (double)chunk_samples / SAMPLE_RATE);
-        fflush(stdout);
-
-        char *text = transcribe(wav, wav_len);
-        free(wav);
-
-        if (text && strlen(text) > 0) {
-            printf(" %zu chars\n", strlen(text));
-            if (result_len > 0 && result_len + 1 < sizeof(result)) {
-                result[result_len++] = ' ';
-            }
-            size_t tlen = strlen(text);
-            if (result_len + tlen < sizeof(result)) {
-                memcpy(result + result_len, text, tlen);
-                result_len += tlen;
-                result[result_len] = '\0';
-            }
-            free(text);
-        } else {
-            printf(" (empty)\n");
-            free(text);
-        }
-    }
-
-    return result;
-}
-
 /* ── Main ───────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -173,7 +123,7 @@ int main(void) {
 
     /* Load API key */
     if (load_env() < 0) {
-        fprintf(stderr, "test_e2e: cannot load .env (need GROQ= or ASSEMBLYAI= key)\n");
+        fprintf(stderr, "test_e2e: cannot load .env (need GROQ= key)\n");
         free(ref_text);
         return 1;
     }
@@ -187,7 +137,7 @@ int main(void) {
     if (samples == 0) goto done;
 
     /* Transcribe via chunked pipeline */
-    char *result = chunked_transcribe(samples);
+    char *result = transcribe_recording(pcm_buf, samples, ACT_COPY);
     ASSERT(result != NULL, "transcription returned non-NULL");
     if (!result) goto done;
 
@@ -224,6 +174,7 @@ int main(void) {
     ASSERT(rev_pct >= 95.0,
            ">=95%% of reference words appear in transcription");
 
+    g_free(result);
 done:
     free(ref_text);
     curl_global_cleanup();

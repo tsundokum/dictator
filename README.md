@@ -30,15 +30,17 @@ sudo usermod -aG input $USER   # log out and back in
 make
 ```
 
-Create `.env` with your [Groq API key](https://console.groq.com/keys) and/or [AssemblyAI API key](https://www.assemblyai.com/):
+Create `.env` with a Groq API key for transcription and translation. [Get a Groq API key](https://console.groq.com/keys)
+
 ```
 GROQ=gsk_...
-ASSEMBLYAI=...
 ```
 
-Groq is the primary transcription backend. If both keys are present, AssemblyAI is used as a fallback when Groq fails. At least one key is required. A provider failure produces a desktop notification with its reason. When Groq transcription falls back to AssemblyAI, the notification says so.
+Dictator contacts Groq when you release a hotkey. You can start another recording while the first request is pending. Dictator processes up to eight released recordings in order and warns you before capture if the queue is full.
 
-You can start another recording while a previous request is pending. Dictator transcribes recordings in order, keeping each recording and its selected action together. Up to eight released recordings can be processing or waiting in memory. If the queue is full, Dictator tells you before you start dictating.
+If a connection drops, the SSL handshake fails, or Groq returns a temporary error, Dictator immediately shows the reason and pauses new recordings. You can finish a recording that was already in progress. Pressing a hotkey while paused shows the current warning. Dictator retries the affected 30-second chunk every three seconds, or after Groq’s longer requested delay. When Groq responds successfully, you can dictate again. The original hotkey action runs once the full recording is transcribed.
+
+Pending audio stays in memory until the service exits. A recording-specific rejection ends that recording and reports the error. For an invalid API key or a certificate verification error, correct the configuration and restart the service. Stopping or restarting Dictator clears pending audio.
 
 Install and enable the systemd service:
 ```bash
@@ -67,7 +69,7 @@ The backend is detected automatically at startup via `XDG_SESSION_TYPE`:
 - **X11** — uses `XGrabKey` for global hotkeys, `xclip` for clipboard, `xdotool` for paste simulation
 - **Wayland** — uses evdev (`/dev/input/event*`) for global hotkeys, `wl-copy` for clipboard, `ydotool` for paste simulation
 
-ALSA recording and transcription (Groq primary, AssemblyAI fallback) work identically on both.
+Both backends use ALSA capture and the same Groq transcription worker.
 
 ### Clipboard behavior
 
