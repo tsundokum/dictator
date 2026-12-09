@@ -136,17 +136,26 @@ static bool capture(enum selection index) {
     init_offer(offer);
     const char *const protocol[] = {"TARGETS", "TIMESTAMP", "MULTIPLE", "SAVE_TARGETS",
         "DELETE", "INSERT_SELECTION", "INSERT_PROPERTY", "LENGTH", "LIST_LENGTH", NULL};
-    const char *const resource[] = {"PIXMAP", "BITMAP", "DRAWABLE", "WINDOW",
+    const char *const resource[] = {"DRAWABLE", "WINDOW",
         "COLORMAP", "application/vnd.portal.files", "application/vnd.portal.filetransfer", NULL};
     bool ok = true;
+    bool needs_image = false;
+    bool has_image = false;
     for (unsigned long i = 0; ok && i < list.count; i++) {
         Atom target = ((Atom *)list.bytes)[i];
         char *name = XGetAtomName(display, target);
         if (!name) { ok = false; break; }
+        bool pixmap = target == XA_PIXMAP || target == XA_BITMAP;
+        bool image = g_str_has_prefix(name, "image/");
         bool skip = contains_name(name, protocol);
         ok = !contains_name(name, resource);
         XFree(name);
         if (!ok || skip) continue;
+        if (pixmap) {
+            // A server-side handle cannot outlive its owner. Keep encoded image data instead.
+            needs_image = true;
+            continue;
+        }
         struct format value;
         if (!read_target(sel, target, &value)) { ok = false; break; }
         size_t unit = value.bits == 32 ? sizeof(long) : value.bits == 16 ? 2 : 1;
@@ -158,9 +167,11 @@ static bool capture(enum selection index) {
         }
         saved_bytes += value.count * unit;
         add_format(offer, value);
+        has_image |= image && value.bits == 8 && value.count > 0;
     }
     g_free(list.bytes);
-    return ok && offer->formats->len && XGetSelectionOwner(display, sel) == owner;
+    return ok && (!needs_image || has_image) && offer->formats->len &&
+           XGetSelectionOwner(display, sel) == owner;
 }
 
 static enum selection slot(Atom atom) {
