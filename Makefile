@@ -42,7 +42,10 @@ test_clipboard: test_clipboard.c clipboard/clipboard.h $(CLIP_OBJS)
 test: test_config test_audio test_clipboard
 	./test_config && ./test_audio && ./test_clipboard
 
-test-clipboard-x11: dictator
+$(GEN)/test-selection-owner: tests/x11_selection_owner.c | $(GEN)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< -lX11
+
+test-clipboard-x11: dictator $(GEN)/test-selection-owner
 	python3 tests/clipboard_x11.py
 
 $(GEN)/test-recording: dictator.c clipboard/clipboard.h $(CLIP_OBJS)

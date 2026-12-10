@@ -68,6 +68,12 @@ class ClipboardTest(unittest.TestCase):
         return subprocess.check_output(["xclip", "-selection", selection, "-o", "-t", target],
                                        env=self.env, timeout=4)
 
+    def seed_partial_offer(self, served, *declined):
+        owner = self.spawn([ROOT / ".build/clipboard/test-selection-owner", served, *declined],
+                           env=self.env, stdout=subprocess.PIPE)
+        read_ready(owner.stdout)
+        self.assertEqual(owner.stdout.readline(), b"ready\n")
+
     def paste(self, extra=""):
         key = self.directory / "xdotool"
         key.write_text('#!/bin/sh\nset -e\nxclip -selection primary -o >> "$RECEIVED"\n' + extra)
@@ -87,6 +93,20 @@ class ClipboardTest(unittest.TestCase):
         self.paste()
         self.assertEqual(self.read("clipboard", "application/octet-stream"), binary)
         self.assertEqual(self.read("primary", "UTF8_STRING"), b"a different value\n")
+
+    def test_refused_utf8_alias_with_readable_text(self):
+        self.seed_partial_offer("UTF8_STRING", "text/plain;charset=utf-8", "text/plain;charset=UTF-8")
+        self.seed("primary", "UTF8_STRING", b"middle-click selection")
+        self.paste()
+        self.assertEqual(self.read("clipboard", "UTF8_STRING"), "original Ж".encode())
+        self.assertEqual(self.read("primary", "UTF8_STRING"), b"middle-click selection")
+
+    def test_refused_format_without_equivalent(self):
+        for served, declined in [("text/html", "text/plain;charset=utf-8"), ("UTF8_STRING", "text/html")]:
+            with self.subTest(served=served, declined=declined):
+                self.seed_partial_offer(served, declined)
+                self.assertIn(f'target="{declined}"', self.failed_snapshot())
+                self.assertEqual(self.read("clipboard", served), "original Ж".encode())
 
     def test_newer_copy_and_empty_primary(self):
         self.seed("clipboard", "UTF8_STRING", b"before")

@@ -77,7 +77,7 @@ Both backends use ALSA capture and the same Groq transcription worker.
 
 The copy-only hotkey leaves the transcript on the clipboard. Both auto-paste hotkeys send Shift+Insert and then restore the previous clipboard and middle-click selection independently. Dictator takes the snapshot when the transcription is ready, so you can copy something else while dictating. A new copy made during the paste takes precedence.
 
-Snapshots keep the original formats in memory, including formatted text, images and file lists. If the data exceeds 128 MiB in total or depends on a live resource such as a file-transfer portal token, Dictator skips the paste. If it cannot confirm a transfer within two seconds, it restores the selections it still owns and reports an unconfirmed paste. To recover the transcript, read the service log.
+Snapshots keep the original formats in memory, including formatted text, images and file lists. On X11, some applications advertise several names for the same UTF-8 text and serve only one. Dictator can restore the readable text and proceed with the paste in that case. If the data exceeds 128 MiB in total or depends on a live resource such as a file-transfer portal token, Dictator skips the paste. If it cannot confirm a transfer within two seconds, it restores the selections it still owns and reports an unconfirmed paste. To recover the transcript, read the service log.
 
 ```bash
 journalctl --user -u dictator.service

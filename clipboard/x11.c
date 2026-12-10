@@ -31,7 +31,7 @@ static XtAppContext app;
 static Time capture_time;
 static gint64 capture_started_ms;
 static size_t saved_bytes;
-static Atom targets, timestamp, multiple;
+static Atom targets, timestamp, multiple, utf8_string;
 static unsigned active_requests;
 static unsigned earlier_reads[SELECTION_COUNT];
 static bool pending(void) { return active_requests != 0; }
@@ -64,13 +64,16 @@ struct reply {
     const char *error;
 };
 
+/* Only an explicit refusal can be skipped for a redundant text format. */
+static const char conversion_declined[] = "owner declined conversion";
+
 static void received(Widget w, XtPointer data, Atom *selection, Atom *type,
                      XtPointer bytes, unsigned long *count, int *bits) {
     (void)w; (void)selection;
     struct reply *r = data;
     if (*type == None || *type == XT_CONVERT_FAIL) {
         if (!r->error)
-            r->error = *type == None ? "owner declined conversion" : "Xt aborted the selection transfer";
+            r->error = *type == None ? conversion_declined : "Xt aborted the selection transfer";
     } else if (!r->error) {
         /* Xlib stores 32-bit properties in native longs, including on LP64. */
         size_t unit = *bits == 32 ? sizeof(long) : *bits == 16 ? 2 : 1;
@@ -100,6 +103,12 @@ static const char *read_target(Atom selection, Atom target, struct format *value
     XtGetSelectionValueIncremental(window, selection, target, received, r, capture_time);
     gint64 deadline = now_ms() + 5000;
     while (!r->ready && !r->error && now_ms() < deadline) dispatch(25);
+    if (r->error == conversion_declined) {
+        /* A refused conversion is terminal. The helper can continue capturing other targets. */
+        g_byte_array_unref(r->bytes);
+        g_free(r);
+        return conversion_declined;
+    }
     if (r->error) return r->error;
     if (!r->ready) return "timed out after 5 seconds";
     *value = r->value;
@@ -142,7 +151,12 @@ static bool snapshot_failed(enum selection index, const char *target, const char
     return false;
 }
 
-static const char *save_target(enum selection index, Atom target, const char *name, bool *has_image) {
+static bool is_utf8_text(const char *name) {
+    return !strcmp(name, "UTF8_STRING") || !g_ascii_strcasecmp(name, "text/plain;charset=utf-8");
+}
+
+static const char *save_target(enum selection index, Atom target, const char *name,
+                               bool *has_image, bool *has_utf8) {
     struct format value;
     const char *error = read_target(slots[index].selection, target, &value);
     if (error) return error;
@@ -155,6 +169,10 @@ static const char *save_target(enum selection index, Atom target, const char *na
     saved_bytes += value.count * unit;
     add_format(&slots[index].original, value);
     *has_image |= g_str_has_prefix(name, "image/") && value.bits == 8 && value.count > 0;
+    if (!*has_utf8 && is_utf8_text(name) && value.bits == 8 &&
+        (value.type == target || value.type == utf8_string) && value.count &&
+        g_utf8_validate(value.bytes, value.count, NULL))
+        *has_utf8 = true;
     return NULL;
 }
 
@@ -184,6 +202,8 @@ static bool capture(enum selection index) {
         "COLORMAP", "application/vnd.portal.files", "application/vnd.portal.filetransfer", NULL};
     const char *image_handle = NULL;
     bool has_image = false;
+    bool has_utf8 = false;
+    g_autofree char *declined_utf8 = NULL;
     for (unsigned long i = 0; i < list.count; i++) {
         Atom target = atoms[i];
         char *name = XGetAtomName(display, target);
@@ -194,12 +214,20 @@ static bool capture(enum selection index) {
             /* A server-side handle needs an encoded image to restore. */
             image_handle = target == XA_PIXMAP ? "PIXMAP" : "BITMAP";
         } else if (!contains_name(name, protocol)) {
-            error = save_target(index, target, name, &has_image);
+            error = save_target(index, target, name, &has_image, &has_utf8);
+            if (error == conversion_declined && is_utf8_text(name)) {
+                /* Some owners advertise several UTF-8 names but only serve one.
+                 * Check for a readable equivalent after trying all targets. */
+                if (!declined_utf8) declined_utf8 = g_strdup(name);
+                error = NULL;
+            }
         }
         if (error) snapshot_failed(index, name, error);
         XFree(name);
         if (error) return false;
     }
+    if (declined_utf8 && !has_utf8)
+        return snapshot_failed(index, declined_utf8, "owner declined conversion and no readable UTF-8 text was saved");
     if (image_handle && !has_image)
         return snapshot_failed(index, image_handle, "no encoded image available");
     if (!offer->formats->len)
@@ -288,13 +316,12 @@ static bool claim(enum selection i, struct offer *offer, Window expected, Time t
 static enum publication publish(enum selection i, const char *text) {
     struct offer *offer = &slots[i].temporary;
     init_offer(offer);
-    Atom utf8 = XInternAtom(display, "UTF8_STRING", False);
     const char *names[] = {"UTF8_STRING", "text/plain;charset=utf-8", "text/plain"};
     for (size_t n = 0; n < G_N_ELEMENTS(names); n++) {
         Atom atom = XInternAtom(display, names[n], False);
         add_format(offer, (struct format){atom, atom, strlen(text), 8, (void *)text});
     }
-    add_format(offer, (struct format){XInternAtom(display, "TEXT", False), utf8,
+    add_format(offer, (struct format){XInternAtom(display, "TEXT", False), utf8_string,
                                       strlen(text), 8, (void *)text});
     gsize len;
     char *latin = g_convert(text, -1, "ISO-8859-1", "UTF-8", NULL, &len, NULL);
@@ -335,5 +362,6 @@ const struct clipboard_backend *x11_clipboard(void) {
     targets = XInternAtom(display, "TARGETS", False);
     timestamp = XInternAtom(display, "TIMESTAMP", False);
     multiple = XInternAtom(display, "MULTIPLE", False);
+    utf8_string = XInternAtom(display, "UTF8_STRING", False);
     return &backend;
 }
