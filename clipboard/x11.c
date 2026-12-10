@@ -29,6 +29,7 @@ static Display *display;
 static Widget window;
 static XtAppContext app;
 static Time capture_time;
+static gint64 capture_started_ms;
 static size_t saved_bytes;
 static Atom targets, timestamp, multiple;
 static unsigned active_requests;
@@ -59,7 +60,8 @@ struct reply {
     struct format value;
     GByteArray *bytes;
     size_t limit;
-    bool ready, failed;
+    bool ready;
+    const char *error;
 };
 
 static void received(Widget w, XtPointer data, Atom *selection, Atom *type,
@@ -67,15 +69,18 @@ static void received(Widget w, XtPointer data, Atom *selection, Atom *type,
     (void)w; (void)selection;
     struct reply *r = data;
     if (*type == None || *type == XT_CONVERT_FAIL) {
-        r->failed = r->ready = true;
-    } else {
+        if (!r->error)
+            r->error = *type == None ? "owner declined conversion" : "Xt aborted the selection transfer";
+    } else if (!r->error) {
         /* Xlib stores 32-bit properties in native longs, including on LP64. */
         size_t unit = *bits == 32 ? sizeof(long) : *bits == 16 ? 2 : 1;
-        if ((*bits != 8 && *bits != 16 && *bits != 32) ||
-            (r->value.type && (r->value.type != *type || r->value.bits != *bits)) ||
-            *count > (r->limit - r->bytes->len) / unit)
-            r->failed = true;
-        if (*count && !r->failed) {
+        if (*bits != 8 && *bits != 16 && *bits != 32)
+            r->error = "invalid property format";
+        else if (r->value.type && (r->value.type != *type || r->value.bits != *bits))
+            r->error = "property type or format changed during transfer";
+        else if (*count > (r->limit - r->bytes->len) / unit)
+            r->error = "transfer exceeds snapshot limit";
+        else if (*count) {
             g_byte_array_append(r->bytes, bytes, *count * unit);
             r->value.count += *count;
         }
@@ -86,7 +91,7 @@ static void received(Widget w, XtPointer data, Atom *selection, Atom *type,
     XtFree(bytes);
 }
 
-static bool read_target(Atom selection, Atom target, struct format *value) {
+static const char *read_target(Atom selection, Atom target, struct format *value) {
     /* A late incremental callback can arrive after a timeout. A failed snapshot
      * ends this helper before it can take ownership of either selection. */
     struct reply *r = g_new0(struct reply, 1);
@@ -94,13 +99,14 @@ static bool read_target(Atom selection, Atom target, struct format *value) {
     r->limit = target == targets ? 4096 * sizeof(Atom) : SNAPSHOT_LIMIT - saved_bytes;
     XtGetSelectionValueIncremental(window, selection, target, received, r, capture_time);
     gint64 deadline = now_ms() + 5000;
-    while (!r->ready && !r->failed && now_ms() < deadline) dispatch(25);
-    if (!r->ready || r->failed) return false;
+    while (!r->ready && !r->error && now_ms() < deadline) dispatch(25);
+    if (r->error) return r->error;
+    if (!r->ready) return "timed out after 5 seconds";
     *value = r->value;
     value->target = target;
     value->bytes = g_byte_array_free(r->bytes, false);
     g_free(r);
-    return true;
+    return NULL;
 }
 
 static void init_offer(struct offer *offer) {
@@ -122,15 +128,53 @@ static void add_format(struct offer *offer, struct format value) {
     g_array_append_val(offer->formats, value);
 }
 
+static bool snapshot_failed(enum selection index, const char *target, const char *reason) {
+    /* Atom names come from other applications. Keep each journal entry bounded and on one line. */
+    char short_name[128];
+    g_strlcpy(short_name, target, sizeof(short_name));
+    g_autofree char *name = g_strescape(short_name, NULL);
+    g_printerr("dictator: X11 clipboard snapshot failed: selection=%s target=\"%s\" "
+               "owner=0x%lx current_owner=0x%lx saved_bytes=%zu elapsed_ms=%" G_GINT64_FORMAT
+               " reason=%s\n",
+               index == PRIMARY ? "PRIMARY" : "CLIPBOARD", name, slots[index].original_owner,
+               XGetSelectionOwner(display, slots[index].selection), saved_bytes,
+               now_ms() - capture_started_ms, reason);
+    return false;
+}
+
+static const char *save_target(enum selection index, Atom target, const char *name, bool *has_image) {
+    struct format value;
+    const char *error = read_target(slots[index].selection, target, &value);
+    if (error) return error;
+    if (value.type == XA_PIXMAP || value.type == XA_DRAWABLE ||
+        value.type == XA_BITMAP || value.type == XA_WINDOW || value.type == XA_COLORMAP) {
+        g_free(value.bytes);
+        return "owner returned a live X11 resource";
+    }
+    size_t unit = value.bits == 32 ? sizeof(long) : value.bits == 16 ? 2 : 1;
+    saved_bytes += value.count * unit;
+    add_format(&slots[index].original, value);
+    *has_image |= g_str_has_prefix(name, "image/") && value.bits == 8 && value.count > 0;
+    return NULL;
+}
+
 static bool capture(enum selection index) {
+    capture_started_ms = now_ms();
     Atom sel = slots[index].selection;
     Window owner = XGetSelectionOwner(display, sel);
     slots[index].original_owner = owner;
     if (owner == None) return true;
 
     struct format list;
-    if (!read_target(sel, targets, &list) || list.type != XA_ATOM ||
-        list.bits != 32 || !list.count || list.count > 4096) return false;
+    const char *error = read_target(sel, targets, &list);
+    if (error) return snapshot_failed(index, "TARGETS", error);
+    g_autofree Atom *atoms = list.bytes;
+    if (list.type != XA_ATOM || list.bits != 32 || !list.count || list.count > 4096) {
+        char reason[128];
+        g_snprintf(reason, sizeof(reason), "invalid format list (type=%lu bits=%d count=%lu)",
+                   list.type, list.bits, list.count);
+        return snapshot_failed(index, "TARGETS", reason);
+    }
 
     struct offer *offer = &slots[index].original;
     init_offer(offer);
@@ -138,40 +182,31 @@ static bool capture(enum selection index) {
         "DELETE", "INSERT_SELECTION", "INSERT_PROPERTY", "LENGTH", "LIST_LENGTH", NULL};
     const char *const resource[] = {"DRAWABLE", "WINDOW",
         "COLORMAP", "application/vnd.portal.files", "application/vnd.portal.filetransfer", NULL};
-    bool ok = true;
-    bool needs_image = false;
+    const char *image_handle = NULL;
     bool has_image = false;
-    for (unsigned long i = 0; ok && i < list.count; i++) {
-        Atom target = ((Atom *)list.bytes)[i];
+    for (unsigned long i = 0; i < list.count; i++) {
+        Atom target = atoms[i];
         char *name = XGetAtomName(display, target);
-        if (!name) { ok = false; break; }
-        bool pixmap = target == XA_PIXMAP || target == XA_BITMAP;
-        bool image = g_str_has_prefix(name, "image/");
-        bool skip = contains_name(name, protocol);
-        ok = !contains_name(name, resource);
+        if (!name) return snapshot_failed(index, "TARGETS", "could not resolve a target atom");
+        if (contains_name(name, resource)) {
+            error = "target depends on a live resource";
+        } else if (target == XA_PIXMAP || target == XA_BITMAP) {
+            /* A server-side handle needs an encoded image to restore. */
+            image_handle = target == XA_PIXMAP ? "PIXMAP" : "BITMAP";
+        } else if (!contains_name(name, protocol)) {
+            error = save_target(index, target, name, &has_image);
+        }
+        if (error) snapshot_failed(index, name, error);
         XFree(name);
-        if (!ok || skip) continue;
-        if (pixmap) {
-            // A server-side handle cannot outlive its owner. Keep encoded image data instead.
-            needs_image = true;
-            continue;
-        }
-        struct format value;
-        if (!read_target(sel, target, &value)) { ok = false; break; }
-        size_t unit = value.bits == 32 ? sizeof(long) : value.bits == 16 ? 2 : 1;
-        if (value.type == XA_PIXMAP || value.type == XA_DRAWABLE ||
-            value.type == XA_BITMAP || value.type == XA_WINDOW || value.type == XA_COLORMAP) {
-            g_free(value.bytes);
-            ok = false;
-            break;
-        }
-        saved_bytes += value.count * unit;
-        add_format(offer, value);
-        has_image |= image && value.bits == 8 && value.count > 0;
+        if (error) return false;
     }
-    g_free(list.bytes);
-    return ok && (!needs_image || has_image) && offer->formats->len &&
-           XGetSelectionOwner(display, sel) == owner;
+    if (image_handle && !has_image)
+        return snapshot_failed(index, image_handle, "no encoded image available");
+    if (!offer->formats->len)
+        return snapshot_failed(index, "TARGETS", "owner offered no restorable formats");
+    if (XGetSelectionOwner(display, sel) != owner)
+        return snapshot_failed(index, "TARGETS", "selection owner changed during capture");
+    return true;
 }
 
 static enum selection slot(Atom atom) {
@@ -284,7 +319,10 @@ const struct clipboard_backend *x11_clipboard(void) {
     int argc = 1;
     char *argv[] = {"dictator", NULL};
     display = XtOpenDisplay(app, NULL, "dictator", "Dictator", NULL, 0, &argc, argv);
-    if (!display) return NULL;
+    if (!display) {
+        g_printerr("dictator: X11 clipboard snapshot failed: could not open display\n");
+        return NULL;
+    }
     window = XtVaAppCreateShell("dictator", "Dictator", applicationShellWidgetClass, display,
                                 XtNwidth, 1, XtNheight, 1, XtNmappedWhenManaged, False, NULL);
     XtRealizeWidget(window);

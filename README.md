@@ -81,6 +81,12 @@ Snapshots keep the original formats in memory, including formatted text, images 
 journalctl --user -u dictator.service
 ```
 
+If auto-paste reports “Could not preserve clipboard” on X11, look up the failed snapshot. The entry identifies the selection (`CLIPBOARD` or the middle-click `PRIMARY` selection), the requested format, the owner window IDs and the reason. A request for `TARGETS` asks the owner which formats it offers. These diagnostics contain only metadata.
+
+```bash
+journalctl --user -u dictator.service --since today -g 'X11 clipboard snapshot failed'
+```
+
 ## Configuration
 
 Optional config file at `/etc/dictator.conf`. If missing, defaults apply. Format is `key = value`, with `#` comments and blank lines allowed.

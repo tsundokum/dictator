@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import selectors
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -61,7 +62,7 @@ class ClipboardTest(unittest.TestCase):
             if not line:
                 self.fail("xclip exited before owning the selection")
             if b"Waiting for selection requests" in line:
-                return
+                return owner
 
     def read(self, selection, target):
         return subprocess.check_output(["xclip", "-selection", selection, "-o", "-t", target],
@@ -94,6 +95,36 @@ class ClipboardTest(unittest.TestCase):
         result = subprocess.run(["xclip", "-selection", "primary", "-o"], env=self.env,
                                 capture_output=True, timeout=4)
         self.assertNotEqual(result.returncode, 0)
+
+    def failed_snapshot(self):
+        result = subprocess.run([ROOT / "dictator", "--clipboard-helper", "x11"],
+                                env=self.env, input=b"private transcript", capture_output=True,
+                                timeout=10, check=True)
+        self.assertEqual(result.stdout, b"\x01")
+        self.assertNotIn(b"private", result.stderr)
+        return result.stderr.decode()
+
+    def test_live_resource_names_the_selection_and_format(self):
+        self.seed("clipboard", "UTF8_STRING", b"private copied text")
+        target = "application/vnd.portal.filetransfer"
+        self.seed("primary", target, b"private portal token")
+        message = self.failed_snapshot()
+        self.assertIn(f'selection=PRIMARY target="{target}"', message)
+        self.assertIn("reason=target depends on a live resource", message)
+        self.assertEqual(self.read("clipboard", "UTF8_STRING"), b"private copied text")
+        self.assertEqual(self.read("primary", target), b"private portal token")
+
+    def test_unresponsive_text_owner_reports_failed_request(self):
+        owner = self.seed("clipboard", "UTF8_STRING", b"private ordinary text")
+        self.assertEqual(self.read("clipboard", "UTF8_STRING"), b"private ordinary text")
+        owner.send_signal(signal.SIGSTOP)
+        try:
+            message = self.failed_snapshot()
+        finally:
+            owner.send_signal(signal.SIGCONT)
+        self.assertIn('selection=CLIPBOARD target="TARGETS"', message)
+        self.assertRegex(message, r"reason=(timed out|Xt aborted)")
+        self.assertRegex(message, r"owner=(0x[1-9a-f][0-9a-f]*) current_owner=\1 ")
 
 
 if __name__ == "__main__":
