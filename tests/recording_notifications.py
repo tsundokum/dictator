@@ -8,6 +8,7 @@ from pathlib import Path
 from queue import Queue
 import shutil
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -145,8 +146,10 @@ def main(binary):
         (directory / "dictator.conf").write_text(config)
         # The ALSA file plugin reads two minutes of distinguishable PCM at null-device speed.
         block = 16000 * 30
-        pcm = b"".join(bytes([i, 0]) * block for i in range(1, 5))
-        (directory / "speech.raw").write_bytes(pcm)
+        pcm = b"".join((struct.pack("<h", level) * 32 + struct.pack("<h", -level) * 32)
+                       * (block // 64) for level in (400, 800, 1200, 1600))
+        source = directory / "speech.raw"
+        source.write_bytes(bytes(len(pcm)))
         (directory / "alsa.conf").write_text(
             'pcm.!default { type file slave.pcm { type null } file "/dev/null" '
             f'infile "{directory}/speech.raw" format "raw" }}\n')
@@ -196,6 +199,12 @@ def main(binary):
         (directory / ".env").write_text("GROQ=fake\n")
         daemon = start()
         outage = "Dictator — Groq unavailable"
+
+        since = len(notices.messages)
+        capture("shift+F1")
+        notices.expect(since, "Dictator", "Recording canceled. No speech detected.")
+        assert proxy.requests.empty() and not (directory / "pasted").exists()
+        source.write_bytes(pcm)
 
         # Disconnect before release, keep the final refused hotkey held across recovery.
         capture("F1", release=False)

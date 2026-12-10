@@ -36,7 +36,9 @@ Create `.env` with a Groq API key for transcription and translation. [Get a Groq
 GROQ=gsk_...
 ```
 
-Dictator contacts Groq when you release a hotkey. You can start another recording while the first request is pending. Dictator processes up to eight released recordings in order and warns you before capture if the queue is full.
+When you release a hotkey, Dictator checks the audio locally. It cancels recordings shorter than 150 ms. For longer recordings, it looks for at least 60 ms of sustained sound above the quiet background. Silence and isolated key clicks can then be discarded before upload. With notifications enabled, you’ll see “Recording canceled. No speech detected.”
+
+Recordings that pass the check go to Groq. You can start another recording while the first request is pending. Dictator processes up to eight released recordings in order and warns you before capture if the queue is full.
 
 If a connection drops, the SSL handshake fails, or Groq returns a temporary error, Dictator immediately shows the reason and pauses new recordings. You can finish a recording that was already in progress. Pressing a hotkey while paused shows the current warning. Dictator retries the affected 30-second chunk every three seconds, or after Groq’s longer requested delay. When Groq responds successfully, you can dictate again. The original hotkey action runs once the full recording is transcribed.
 

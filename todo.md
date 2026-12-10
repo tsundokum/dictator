@@ -1,6 +1,6 @@
 # Dictator tasks
 
-- [ ] **Cancel silent recordings before upload.** When the user releases the hotkey, check the recording locally for speech. If it contains only silence or background noise, skip the request and show “Recording canceled. No speech detected.” when notifications are enabled. Evaluate whether the detection threshold needs calibration for microphone gain and background noise.
+- [x] **Cancel silent recordings before upload.** On release, discard taps shorter than 150 ms and check the audio for sustained sound above the quiet background. Canceled recordings skip the request and show “Recording canceled. No speech detected.” when notifications are enabled. Loud background sounds can still trigger the filter.
   - **Verify** by holding and releasing the hotkey without speaking. No request should reach the server and no transcript such as “thank you” should appear. Repeat with a quietly spoken phrase and confirm it is transcribed.
 
 - [x] **Retry dictation after a connection error.** Keep the full recording and the selected action. Show the Groq error immediately and pause new recordings. Retry the failed chunk every three seconds, honoring a longer delay requested by Groq. Resume dictation on recovery and complete the original action once.

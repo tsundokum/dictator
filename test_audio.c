@@ -338,20 +338,36 @@ static void test_chunk_translate(void) {
 static void test_queued_audio(void) {
     cfg.notify = 0;
     job_queue = g_async_queue_new();
-    pcm_pos = 2;
-    pcm_buf[0] = 13;
-    pcm_buf[1] = -7;
-    submit_recording(ACT_TRANSLATE);
-    pcm_pos = 1;
-    pcm_buf[0] = 22;
+
+    const size_t minimum = SAMPLE_RATE * MIN_RECORDING_MS / 1000;
+    pcm_pos = minimum - 1;
+    for (size_t i = 0; i < pcm_pos; i++) pcm_buf[i] = i % 64 < 32 ? 10000 : -10000;
     submit_recording(ACT_COPY);
-    pcm_buf[0] = 0;
+    pcm_pos = 3 * SAMPLE_RATE;
+    memset(pcm_buf, 0, pcm_pos * sizeof(*pcm_buf));
+    submit_recording(ACT_PASTE);
+    /* A quiet steady background with DC offset and one loud key click. */
+    for (size_t i = 0; i < pcm_pos; i++) pcm_buf[i] = 1200 + (i % 64 < 32 ? 60 : -60);
+    pcm_buf[pcm_pos / 2] = INT16_MIN;
+    submit_recording(ACT_TRANSLATE);
+    ASSERT(g_async_queue_length(job_queue) == 0 && atomic_load(&pending_jobs) == 0,
+           "taps, silence and isolated clicks never enter the transcription queue");
+
+    /* Short, voiced sounds, including one at a low microphone level. */
+    pcm_pos = minimum;
+    for (size_t i = 0; i < pcm_pos; i++) pcm_buf[i] = i % 64 < 32 ? 200 : -200;
+    submit_recording(ACT_TRANSLATE);
+    pcm_pos = SAMPLE_RATE / 4;
+    memset(pcm_buf, 0, pcm_pos * sizeof(*pcm_buf));
+    for (size_t i = pcm_pos / 2; i < pcm_pos; i++) pcm_buf[i] = i % 64 < 32 ? 40 : -40;
+    submit_recording(ACT_COPY);
+    memset(pcm_buf, 0, pcm_pos * sizeof(*pcm_buf));
     struct recording_job *first = g_async_queue_try_pop(job_queue);
     struct recording_job *second = g_async_queue_try_pop(job_queue);
-    ASSERT(first && first->action == ACT_TRANSLATE && first->count == 2 &&
-           first->samples[0] == 13 && first->samples[1] == -7, "first recording preserved");
-    ASSERT(second && second->action == ACT_COPY && second->count == 1 &&
-           second->samples[0] == 22, "second recording preserved");
+    ASSERT(first && first->action == ACT_TRANSLATE && first->count == minimum &&
+           first->samples[0] == 200 && first->samples[32] == -200, "first recording preserved");
+    ASSERT(second && second->action == ACT_COPY && second->count == pcm_pos &&
+           second->samples[pcm_pos - 1] == 40, "quiet recording preserved");
     g_free(first);
     g_free(second);
     atomic_store(&pending_jobs, MAX_PENDING_JOBS);

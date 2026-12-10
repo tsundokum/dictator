@@ -41,6 +41,7 @@
 #define PERIOD_FRAMES 1024
 #define CHUNK_SECONDS 30
 #define CHUNK_SAMPLES (SAMPLE_RATE * CHUNK_SECONDS)
+#define MIN_RECORDING_MS 150
 
 static int16_t  pcm_buf[BUF_SAMPLES];
 static size_t   pcm_pos;           /* samples written */
@@ -735,9 +736,43 @@ static gpointer transcription_worker(gpointer unused) {
     }
 }
 
+/* Look for 60 ms of sustained sound above the quiet background. Subtract the
+ * mean of each 20 ms frame so microphone DC offset does not count as sound. */
+static bool has_audible_signal(const int16_t *samples, size_t count) {
+    const int frame = SAMPLE_RATE / 50;
+    const int min_power = 24 * 24, max_power = 160 * 160;
+    int quietest = max_power, sustained = 0, previous = 0, before_previous = 0;
+    for (size_t end = frame; end <= count; end += frame) {
+        int64_t sum = 0, squares = 0;
+        for (size_t i = end - frame; i < end; i++) {
+            int sample = samples[i];
+            sum += sample;
+            squares += sample * sample;
+        }
+        int power = (squares - sum * sum / frame) / frame;
+        if (end >= 3 * (size_t)frame) {
+            quietest = MIN(quietest, MAX(power, MAX(previous, before_previous)));
+            sustained = MAX(sustained, MIN(power, MIN(previous, before_previous)));
+            /* Require a 6 dB rise above the quiet background. Bound the threshold
+             * so a word that fills the recording can pass without a silent lead-in. */
+            if (sustained >= CLAMP(4 * quietest, min_power, max_power)) return true;
+        }
+        before_previous = previous;
+        previous = power;
+    }
+    return false;
+}
+
 static void submit_recording(enum action action) {
     if (!pcm_pos) {
         notify("No audio captured");
+        return;
+    }
+    bool tap = pcm_pos < SAMPLE_RATE * MIN_RECORDING_MS / 1000;
+    if (tap || !has_audible_signal(pcm_buf, pcm_pos)) {
+        fprintf(stderr, "dictator: recording canceled (%zu ms): %s\n",
+                pcm_pos / (SAMPLE_RATE / 1000), tap ? "too short" : "no speech detected");
+        notify("Recording canceled. No speech detected.");
         return;
     }
     size_t bytes = pcm_pos * sizeof(*pcm_buf);
